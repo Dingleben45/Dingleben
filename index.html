@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dingleben · Ragdoll Boxing</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111014;color:#f5eee4;font:15px system-ui,sans-serif}
+main{width:min(1100px,96%);margin:clamp(16px,5vh,60px) auto}header,.bottom,.fighters{display:flex;justify-content:space-between;align-items:center;gap:16px}
+h1{font-size:clamp(37px,7vw,80px);letter-spacing:-.08em;line-height:.9;margin:0 0 12px;font-style:italic;text-transform:uppercase}p{margin:0;color:#c0b7ae}
+button{color:#f5eee4;background:#25232a;border:1px solid #554f58;border-radius:4px;padding:10px 15px;font:inherit;cursor:pointer;touch-action:none}button:hover,button:focus-visible,button[aria-pressed=true]{background:#423b4b}
+.fighters{margin:22px 0 12px;align-items:stretch}.fighter{flex:1;background:#1d1b21;border-top:3px solid var(--team);padding:10px 14px;min-width:0}.fighter h2{margin:0 0 7px;font-size:16px;color:var(--team)}.meter{display:grid;grid-template-columns:89px 1fr 30px;align-items:center;gap:6px;margin:3px 0;font-size:12px}.meter output{text-align:right;font-variant-numeric:tabular-nums}progress{width:100%;height:8px;appearance:none;border:0;background:#37333c}progress::-webkit-progress-bar{background:#37333c}progress::-webkit-progress-value{background:var(--team)}progress::-moz-progress-bar{background:var(--team)}
+.stage{position:relative;border:1px solid #443e49;background:#17151e}canvas{display:block;width:100%;height:auto}.overlay{position:absolute;inset:0;display:grid;place-content:center;text-align:center;background:#111014aa;padding:8px}.overlay[hidden]{display:none}.overlay strong{font-size:clamp(23px,6vw,65px);font-style:italic;letter-spacing:-.05em}.overlay button{justify-self:center;margin-top:8px;background:#aee6df;color:#111014;font-weight:700}
+.bottom{margin-top:12px;flex-wrap:wrap}.keys{display:flex;gap:5px;flex-wrap:wrap}.keys button{font-size:13px;padding:8px 10px}#status{min-height:1.4em;font-variant-numeric:tabular-nums}
+@media(max-width:540px){.fighters{gap:6px;margin-top:14px}.fighter{padding:7px}.meter{grid-template-columns:70px 1fr 23px;font-size:10px}header{gap:5px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><h1>Dingleben</h1><p>Ragdoll boxing · Player vs CPU</p></div><div><button id="pause">Pause</button> <button id="reset">Reset</button></div></header>
+<section class="fighters" aria-label="Fighter condition">
+<div class="fighter" id="player" style="--team:#88e7da"><h2>PLAYER</h2></div>
+<div class="fighter" id="cpu" style="--team:#ff9e7c"><h2>CPU</h2></div>
+</section>
+<div class="stage">
+<canvas id="ring" width="1000" height="445" aria-label="Side view of a boxing ring with two ragdoll fighters"></canvas>
+<div class="overlay" id="overlay"><strong id="headline">Ready to box?</strong><button id="action">Start bout</button></div>
+</div>
+<div class="bottom"><p id="status" role="status">Two minutes · One round</p><div class="keys" aria-label="Controls">
+<button data-key="KeyA">A · Left</button><button data-key="KeyD">D · Right</button>
+<button data-key="KeyJ">J · Quick punch</button><button data-key="KeyK">K · Power punch</button><button data-key="Space">Space · Guard</button>
+</div></div>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const canvas = byId('ring');
+const ctx = canvas.getContext('2d');
+const floor = 385;
+const step = 1 / 120;
+const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
+const meters = [['health', 'Condition'], ['stamina', 'Stamina'], ['concussion', 'Concussion'], ['body', 'Body damage'], ['arm', 'Arm fatigue']];
+const held = new Set();
+const taps = new Set();
+const particles = [];
+let fighters, time, state, result, aiClock, aiGuard, impact, tick;
+const parts = {
+  head: [0,-145,19], chest:[0,-112,19], hip:[0,-69,17],
+  backElbow:[-17,-96,8], backGlove:[-4,-126,14], frontElbow:[16,-94,8], frontGlove:[34,-121,14],
+  backKnee:[-16,-38,9], backFoot:[-24,-8,8], frontKnee:[17,-38,9], frontFoot:[26,-8,8]
+};
+const links = [
+  ['head','chest'], ['chest','hip'], ['chest','backElbow'], ['backElbow','backGlove'],
+  ['chest','frontElbow'], ['frontElbow','frontGlove'], ['hip','backKnee'],
+  ['backKnee','backFoot'], ['hip','frontKnee'], ['frontKnee','frontFoot']
+];
+function createFighter(x, face, color, label) {
+  const nodes = {};
+  for (const [name,[dx,dy,r]] of Object.entries(parts)) {
+    nodes[name] = {x:x+dx*face,y:floor+dy,px:x+dx*face,py:floor+dy,r};
+  }
+  return {nodes, face, color, label, health:100, stamina:100, concussion:0, body:0, arm:0,
+    attack:null, cooldown:0, stun:0, guard:false, fallen:false, score:0, move:0};
+}
+for (const id of ['player','cpu']) {
+  for (const [key,label] of meters) {
+    const row = document.createElement('label');
+    row.className = 'meter';
+    row.innerHTML = '<span>'+label+'</span><progress max="100"></progress><output></output>';
+    byId(id).append(row);
+    row.dataset.meter = key;
+  }
+}
+function setState(next) {
+  state = next;
+  byId('overlay').hidden = next === 'live';
+  byId('pause').disabled = next === 'ready' || next === 'ended';
+  byId('pause').textContent = next === 'paused' ? 'Resume' : 'Pause';
+  byId('headline').textContent = {ready:'Ready to box?',paused:'Paused',ended:result}[next] || '';
+  byId('action').textContent = {ready:'Start bout',paused:'Resume bout',ended:'Fight again'}[next] || '';
+  held.clear();
+  taps.clear();
+  for (const button of document.querySelectorAll('[data-key]')) button.setAttribute('aria-pressed','false');
+}
+function reset(next = 'ready') {
+  fighters = [createFighter(375,1,'#88e7da','Player'),createFighter(625,-1,'#ff9e7c','CPU')];
+  time = 120; aiClock = 0; aiGuard = 0; impact = 0; tick = 0; result = '';
+  particles.length = 0;
+  setState(next);
+}
+function startPunch(f, power) {
+  const cost = power ? 19 : 9;
+  if (f.attack || f.cooldown > 0 || f.stun > 0 || f.stamina < cost || f.guard) return;
+  f.stamina -= cost;
+  f.attack = {power, t:0, windup:power?.24:.12, reach:power?.16:.13, hit:false};
+}
+function pose(f, other) {
+  const hip = f.nodes.hip;
+  const direction = Math.sign(other.nodes.hip.x-hip.x);
+  if (Math.abs(other.nodes.hip.x-hip.x)>34) f.face = direction;
+  const stride = Math.sin(tick*19) * f.move * 14;
+  const sway = Math.sin(tick*7) * (f.concussion/100) * 13;
+  for (const [name,n] of Object.entries(f.nodes)) {
+    let [dx,dy] = parts[name];
+    if (name.endsWith('Foot') || name.endsWith('Knee')) {
+      const phase = name.startsWith('back') ? stride : -stride;
+      dx += phase*f.face;
+      dy -= Math.max(0,phase)*.36;
+    }
+    if (f.guard && name.endsWith('Glove')) {
+      dx = name.startsWith('back') ? 9 : 23;
+      dy = -142;
+    }
+    const a = f.attack;
+    if (a && name === (a.power ? 'backGlove' : 'frontGlove')) {
+      const extension = a.t < a.windup ? -.30*a.t/a.windup :
+        Math.sin(Math.PI*clamp((a.t-a.windup)/(a.reach+.14),0,1));
+      dx += extension*(a.power?83:63);
+      dy += extension*(a.power?22:-42);
+    }
+    let vx = (n.x-n.px)*.975;
+    let vy = (n.y-n.py)*.975;
+    if (!f.fallen) {
+      const support = f.stun>0 ? .46 : 1;
+      vx += ((hip.x + dx*f.face + sway*(name==='head'?1:.45) - n.x)*.046 +
+        f.move*.27*(1-f.body*.005))*support;
+      vy += (floor+dy-n.y)*.055*support;
+    }
+    n.px=n.x; n.py=n.y;
+    n.x+=vx; n.y+=vy+.20;
+  }
+}
+function solve(f) {
+  for (const [first,second] of links) {
+    const a=f.nodes[first], b=f.nodes[second];
+    const dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy)||1;
+    const [ax,ay]=parts[first], [bx,by]=parts[second];
+    const length=Math.hypot(bx-ax,by-ay);
+    const punching = f.attack && second === (f.attack.power?'backGlove':'frontGlove');
+    const target = punching ? length+Math.max(0,d-length)*.78 : length;
+    const correction=(d-target)/d*.27;
+    a.x+=dx*correction; a.y+=dy*correction;
+    b.x-=dx*correction; b.y-=dy*correction;
+  }
+  for(const n of Object.values(f.nodes)) {
+    n.x=clamp(n.x,50+n.r,950-n.r);
+    if(n.y+n.r>floor) {
+      n.y=floor-n.r;
+      n.px=n.x-(n.x-n.px)*.67;
+      n.py=n.y+Math.max(0,n.y-n.py)*.16;
+    }
+  }
+}
+function separate(a,b) {
+  const left=a.nodes.hip.x<=b.nodes.hip.x?a:b;
+  const right=left===a?b:a;
+  const gap = right.nodes.hip.x-left.nodes.hip.x;
+  if(gap>=54 || a.fallen || b.fallen) return;
+  const shift=(54-gap)*.28;
+  for(const n of Object.values(left.nodes)){n.x-=shift;n.px-=shift;}
+  for(const n of Object.values(right.nodes)){n.x+=shift;n.px+=shift;}
+}
+function contact(f, opponent) {
+  const a=f.attack;
+  if(!a || a.hit || a.t<a.windup || a.t>a.windup+a.reach) return;
+  const glove=f.nodes[a.power?'backGlove':'frontGlove'];
+  const damageZones = a.power ? ['chest','head'] : ['head','chest'];
+  const candidates = opponent.guard ? ['frontGlove','backGlove',...damageZones] : damageZones;
+  for(const name of candidates) {
+    const target=opponent.nodes[name];
+    if(Math.hypot(glove.x-target.x,glove.y-target.y)>glove.r+target.r) continue;
+    const blocked=opponent.guard && (name.endsWith('Glove') || opponent.stamina>4);
+    const speed=Math.hypot(glove.x-glove.px,glove.y-glove.py);
+    const force=(a.power?17:10)+clamp(speed,0,9)*.75;
+    const damage=force*(blocked?.18:1)*(1-f.arm*.004);
+    opponent.health-=damage;
+    opponent.stamina=Math.max(0,opponent.stamina-force*(blocked?.64:.29));
+    if(blocked) opponent.arm=clamp(opponent.arm+force*.60,0,100);
+    else if(name==='head') opponent.concussion=clamp(opponent.concussion+force*1.03,0,100);
+    else opponent.body=clamp(opponent.body+force*.97,0,100);
+    if(!blocked) opponent.stun=(a.power?.23:.12)+opponent.concussion*.002;
+    target.px-=f.face*damage*.45;
+    target.py+=damage*.12;
+    f.arm=clamp(f.arm+(a.power?4:2),0,100);
+    f.score+=damage;
+    a.hit=true;
+    impact=1;
+    for(let i=0;i<9;i++) particles.push({x:glove.x,y:glove.y,vx:(Math.random()-.5)*8,vy:(Math.random()-.7)*7,life:.27,color:blocked?'#d9d4db':'#ffd89c'});
+    break;
+  }
+}
+function control(cpu, player) {
+  const distance=Math.abs(player.nodes.hip.x-cpu.nodes.hip.x);
+  aiClock-=step; aiGuard-=step;
+  cpu.guard=!cpu.attack && cpu.stun<=0 && cpu.stamina>7 && aiGuard>0;
+  cpu.move=cpu.attack?0:distance>116?cpu.face:distance<86 && cpu.stamina<35?-cpu.face:0;
+  if(aiClock>0) return;
+  aiClock=.12+Math.random()*.16;
+  if(distance<155 && player.attack && Math.random()<.54) aiGuard=.28;
+  else if(distance<142 && Math.random()<.78) startPunch(cpu,Math.random()<.34);
+}
+function finish() {
+  const [player,cpu]=fighters;
+  const knocked = f => f.health<=0 || f.concussion>=100;
+  player.fallen=knocked(player); cpu.fallen=knocked(cpu);
+  if(player.fallen || cpu.fallen) {
+    result=player.fallen && cpu.fallen?'Double knockout':player.fallen?'CPU wins by KO':'Player wins by KO';
+  } else if(time<=0) {
+    const lead=player.score-cpu.score;
+    result=Math.abs(lead)<2?'Draw by decision':lead>0?'Player wins by decision':'CPU wins by decision';
+  } else return;
+  setState('ended');
+}
+function simulate() {
+  tick+=step;
+  const [player,cpu]=fighters;
+  if(state==='live') {
+    time=Math.max(0,time-step);
+    for(const f of fighters) {
+      f.stun=Math.max(0,f.stun-step);
+      f.cooldown=Math.max(0,f.cooldown-step);
+      f.stamina=clamp(f.stamina+step*(f.guard?4:15)*(1-f.body*.007),0,100);
+      f.arm=Math.max(0,f.arm-step*1.3);
+      if(f.attack) {
+        f.attack.t+=step;
+        if(f.attack.t>f.attack.windup+f.attack.reach+.14) {
+          f.cooldown=(f.attack.power?.25:.12)+f.concussion*.002;
+          f.attack=null;
+        }
+      }
+    }
+    player.guard=held.has('Space') && !player.attack && player.stamina>4 && player.stun<=0;
+    player.move=(Number(held.has('KeyD'))-Number(held.has('KeyA')))*(player.attack?.4:player.guard?.55:1);
+    if(taps.has('KeyK')) startPunch(player,true);
+    else if(taps.has('KeyJ')) startPunch(player,false);
+    taps.clear();
+    control(cpu,player);
+  } else {
+    for(const f of fighters){f.move=0;f.guard=false;f.attack=null;}
+  }
+  pose(player,cpu); pose(cpu,player);
+  for(let i=0;i<5;i++){solve(player);solve(cpu);separate(player,cpu);}
+  if(state==='live'){contact(player,cpu);contact(cpu,player);finish();}
+  impact=Math.max(0,impact-step*5);
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];
+    p.x+=p.vx; p.y+=p.vy; p.vy+=.19; p.life-=step;
+    if(p.life<=0) particles.splice(i,1);
+  }
+}
+function line(x1,y1,x2,y2,width,color) {
+  ctx.strokeStyle=color;ctx.lineWidth=width;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();
+}
+function circle(x,y,r,color) {
+  ctx.fillStyle=color;ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fill();
+}
+function drawFighter(f) {
+  const {head,chest,hip,frontGlove,backGlove}=f.nodes;
+  ctx.fillStyle='#14122188';ctx.beginPath();
+  ctx.ellipse(hip.x,floor+5,57,9,0,0,Math.PI*2);ctx.fill();
+  for(const [first,second] of links) {
+    const a=f.nodes[first],b=f.nodes[second];
+    const arm=second.includes('Glove')||second.includes('Elbow');
+    const width=second==='hip'?34:arm?12:18;
+    line(a.x,a.y,b.x,b.y,width+5,'#141221');
+    line(a.x,a.y,b.x,b.y,width,second.startsWith('back')?'#5c596b':f.color);
+  }
+  line(hip.x-12,hip.y,hip.x+12,hip.y,12,'#272436');
+  line(chest.x,chest.y-4,hip.x,hip.y-12,12,'#f8f2e65e');
+  circle(head.x,head.y,head.r+3,'#151320');
+  circle(head.x,head.y,head.r,f.color);
+  line(head.x+f.face*5,head.y-4,head.x+f.face*12,head.y-4,3,'#1c1a28');
+  for(const glove of [backGlove,frontGlove]){
+    circle(glove.x,glove.y,glove.r+3,'#151320');
+    circle(glove.x,glove.y,glove.r,glove===backGlove?'#74657b':f.color);
+    circle(glove.x-4,glove.y-5,4,'#ffffff70');
+  }
+  if(f.stun>0&&!f.fallen) circle(head.x+Math.sin(tick*28)*23,head.y-27,3,'#ffe0a2');
+}
+let lastStatus='';
+function draw() {
+  const background=ctx.createLinearGradient(0,0,0,445);
+  background.addColorStop(0,'#1b1725');background.addColorStop(1,'#392c42');
+  ctx.fillStyle=background;ctx.fillRect(0,0,1000,445);
+  for(const x of [180,500,820]){
+    const light=ctx.createRadialGradient(x,33,1,x,100,230);
+    light.addColorStop(0,'#c7abf53b');light.addColorStop(1,'#c7abf500');
+    ctx.fillStyle=light;ctx.fillRect(x-230,0,460,380);
+    ctx.fillStyle='#e2d5ee';ctx.fillRect(x-38,19,76,5);
+  }
+  ctx.fillStyle='#6b586e';ctx.beginPath();ctx.moveTo(98,316);ctx.lineTo(902,316);
+  ctx.lineTo(985,414);ctx.lineTo(15,414);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#3b303f';ctx.fillRect(15,414,970,22);
+  line(48,387,952,387,2,'#b19eae');
+  for(const y of [228,267,306]) line(93,y,907,y,5,y===267?'#b7a4be':'#53445c');
+  for(const x of [93,907]){
+    line(x,215,x,348,19,'#231d30');
+    line(x,218,x,305,13,x<500?'#78bcb7':'#ce826e');
+  }
+  ctx.fillStyle='#ddcbe329';ctx.font='italic 900 48px system-ui';ctx.textAlign='center';
+  ctx.fillText('DINGLEBEN',500,369);
+  for(const f of fighters) drawFighter(f);
+  for(const p of particles){ctx.globalAlpha=p.life/.27;circle(p.x,p.y,3,p.color);}
+  ctx.globalAlpha=1;
+  if(impact>.5){ctx.strokeStyle='#ffcd9944';ctx.lineWidth=impact*6;ctx.strokeRect(2,2,996,441);}
+  for(const [index,id] of ['player','cpu'].entries()){
+    for(const row of byId(id).querySelectorAll('[data-meter]')){
+      const value=Math.round(clamp(fighters[index][row.dataset.meter],0,100));
+      row.querySelector('progress').value=value;
+      row.querySelector('output').value=value;
+    }
+  }
+  const seconds=Math.ceil(time);
+  const clock=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+  const status=state==='ready'?'Two minutes · One round':state==='ended'?result+' · '+clock:'Round 1 · '+clock;
+  if(status!==lastStatus){byId('status').textContent=status;lastStatus=status;}
+}
+const keys=new Set(['KeyA','KeyD','KeyJ','KeyK','Space','ArrowLeft','ArrowRight']);
+const normalize=key=>({ArrowLeft:'KeyA',ArrowRight:'KeyD'})[key]||key;
+function press(key) {
+  if(state!=='live') return;
+  if(!held.has(key) && (key==='KeyJ'||key==='KeyK')) taps.add(key);
+  held.add(key);
+}
+function pause() {
+  if(state==='live') setState('paused');
+  else if(state==='paused') setState('live');
+}
+window.addEventListener('keydown',event=>{
+  if(event.code==='Escape'&&!event.repeat){pause();return;}
+  if(event.code==='KeyR'&&!event.repeat){reset('live');return;}
+  if(!keys.has(event.code)||state!=='live') return;
+  event.preventDefault();
+  press(normalize(event.code));
+});
+window.addEventListener('keyup',event=>held.delete(normalize(event.code)));
+window.addEventListener('blur',()=>{if(state==='live') pause();});
+for(const button of document.querySelectorAll('[data-key]')){
+  button.addEventListener('pointerdown',event=>{
+    if(event.button!==0||state!=='live')return;
+    button.setPointerCapture(event.pointerId);
+    button.setAttribute('aria-pressed','true');
+    press(button.dataset.key);
+  });
+  for(const name of ['pointerup','pointercancel','lostpointercapture']) button.addEventListener(name,()=>{
+    held.delete(button.dataset.key);button.setAttribute('aria-pressed','false');
+  });
+}
+byId('action').onclick=()=>state==='paused'?pause():reset('live');
+byId('pause').onclick=pause;
+byId('reset').onclick=()=>reset('live');
+reset();
+let previous=performance.now(),accumulator=0;
+function frame(now) {
+  accumulator+=Math.min(.05,(now-previous)/1000);
+  previous=now;
+  while(accumulator>=step){
+    if(state==='live'||state==='ended') simulate();
+    accumulator-=step;
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
